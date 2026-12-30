@@ -18,7 +18,7 @@ const MODELS = {
   approver: "groq/openai/gpt-oss-120b",
 };
 
-const ARTIFACT_DIR = ".agent-artifacts";
+const ARTIFACT_DIR = `.agent-artifacts/ticket-${ticketId}`;
 fs.mkdirSync(ARTIFACT_DIR, { recursive: true });
 
 const sh = (cmd) => execSync(cmd, { encoding: "utf8" }).trim();
