@@ -4,22 +4,67 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline/promises";
 
+const fromArg = process.argv.find((a) => a.startsWith("--from="));
+const startStep = fromArg ? Number(fromArg.split("=")[1]) : 1;
+
+if (fs.existsSync(".env")) {
+  process.loadEnvFile(".env");
+}
+
+async function runGroqDirect(name, roleFile, prompt) {
+  console.log(`\n  → [${name}] calling Groq directly (openai/gpt-oss-120b)...`);
+  const apiKey = process.env.GROQ_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error("Missing GROQ_API_KEY in .env or environment.");
+  }
+
+  const handbook = fs.readFileSync("AGENTS.md", "utf8");
+  const roleSpec = fs.readFileSync(roleFile, "utf8");
+
+  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: "openai/gpt-oss-120b",
+      temperature: 0.2,
+      messages: [
+        { role: "system", content: `${handbook}\n\n---\n\n${roleSpec}` },
+        { role: "user", content: prompt },
+      ],
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Groq ${name} HTTP ${res.status}: ${await res.text()}`);
+  }
+  const data = await res.json();
+  return data.choices[0].message.content.trim();
+}
+
 const ticketId = process.argv[2];
 if (!ticketId) {
-  console.error("Usage: node scripts/run-ticket.mjs <github-issue-number>");
+  console.error(
+    "Usage: node scripts/run-ticket.mjs <github-issue-number> [--from=1..6]",
+  );
   process.exit(1);
 }
 
 // Match these exact strings to `opencode models`
 const MODELS = {
   planner: "groq/openai/gpt-oss-120b",
-  coder: "vmlx/qwen-3.5-9b",
-  testWriter: "vmlx/gemma-4-12b",
+  coder: "vmlx/lmstudio-community/Qwen3.5-9B-MLX-4bit",
+  testWriter: "vmlx/lmstudio-community/Qwen3.5-9B-MLX-4bit",
   approver: "groq/openai/gpt-oss-120b",
 };
 
-const ARTIFACT_DIR = `.agent-artifacts/ticket-${ticketId}`;
+const ARTIFACT_DIR = path.join(".agent-artifacts", `ticket-${ticketId}`);
 fs.mkdirSync(ARTIFACT_DIR, { recursive: true });
+
+const ticketCachePath = path.join(ARTIFACT_DIR, "ticket.json");
+const planPath = path.join(ARTIFACT_DIR, "plan.md");
 
 const sh = (cmd) => execSync(cmd, { encoding: "utf8" }).trim();
 
@@ -31,74 +76,117 @@ function runSubAgent(name, model, roleFile, prompt) {
 
   const res = spawnSync("opencode", ["run", "-m", model, fullPrompt], {
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["ignore", "inherit", "pipe"],
   });
-  if (res.status !== 0) {
-    throw new Error(`${name} failed (${model}): ${res.stderr}`);
+  if (res.error || res.status !== 0) {
+    throw new Error(
+      `${name} failed (${model})\n` +
+        `status: ${res.status}\n` +
+        `error: ${res.error?.message || "none"}\n` +
+        `stderr: ${res.stderr || "empty"}`,
+    );
   }
-  return res.stdout.trim();
 }
 
 // 1. Intake Ticket
-console.log(`\n[1/6] Fetching GitHub Issue #${ticketId}...`);
-const issue = JSON.parse(sh(`gh issue view ${ticketId} --json title,body`));
-const ticketText = `Issue #${ticketId}: ${issue.title}\n\n${issue.body}`;
-const branch = `agent/ticket-${ticketId}`;
+let issue;
+let ticketText;
+let branch = `agent/ticket-${ticketId}`;
 
-sh("git checkout main && git pull --ff-only origin main");
-sh(`git checkout -B ${branch}`);
+if (startStep <= 1) {
+  console.log(`\n[1/6] Fetching GitHub Issue #${ticketId}...`);
+  issue = JSON.parse(sh(`gh issue view ${ticketId} --json title,body`));
+  ticketText = `Issue #${ticketId}: ${issue.title}\n\n${issue.body}`;
+  fs.writeFileSync(
+    ticketCachePath,
+    JSON.stringify({ issue, ticketText, branch }, null, 2),
+  );
+
+  sh("git checkout main && git pull --ff-only origin main");
+  sh(`git checkout -B ${branch}`);
+} else {
+  console.log(`\n[1/6] Skipped (resuming from step ${startStep})`);
+  if (fs.existsSync(ticketCachePath)) {
+    const cached = JSON.parse(fs.readFileSync(ticketCachePath, "utf8"));
+    issue = cached.issue;
+    ticketText = cached.ticketText;
+    branch = cached.branch || branch;
+  } else {
+    issue = JSON.parse(sh(`gh issue view ${ticketId} --json title,body`));
+    ticketText = `Issue #${ticketId}: ${issue.title}\n\n${issue.body}`;
+  }
+}
 
 // 2. Plan-Before-Code Phase
-console.log("\n[2/6] Explore & Plan phase...");
-const repoFiles = sh("git ls-files");
-const plan = runSubAgent(
-  "Planner",
-  MODELS.planner,
-  "agents/planner.md",
-  `Ticket:\n${ticketText}\n\nExisting files:\n${repoFiles}`,
-);
-const planPath = path.join(ARTIFACT_DIR, "plan.md");
-fs.writeFileSync(planPath, plan);
-console.log(
-  `\n--- PROPOSED PLAN (${planPath}) ---\n${plan}\n-----------------------------------\n`,
-);
+let plan;
+if (startStep <= 2) {
+  console.log("\n[2/6] Explore & Plan phase...");
+  const repoFiles = sh("git ls-files");
 
-// Human-in-the-loop Checkpoint
-const rl = readline.createInterface({
-  input: process.stdin,
-  output: process.stdout,
-});
-const answer = (
-  await rl.question("Approve plan and proceed to coding? (y/N): ")
-)
-  .trim()
-  .toLowerCase();
-rl.close();
-if (answer !== "y" && answer !== "yes") {
-  console.log("Aborted by reviewer. Refine the ticket or plan.md and re-run.");
-  process.exit(0);
+  if (fs.existsSync(planPath)) {
+    plan = fs.readFileSync(planPath, "utf8");
+  } else {
+    plan = await runGroqDirect(
+      "Planner",
+      "agents/planner.md",
+      `Ticket:\n${ticketText}\n\nExisting files:\n${repoFiles}`,
+    );
+    fs.writeFileSync(planPath, plan);
+  }
+  console.log(
+    `\n--- PROPOSED PLAN (${planPath}) ---\n${plan}\n-----------------------------------\n`,
+  );
+
+  // Human-in-the-loop Checkpoint
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
+  const answer = (
+    await rl.question("Approve plan and proceed to coding? (y/N): ")
+  )
+    .trim()
+    .toLowerCase();
+  rl.close();
+  if (answer !== "y" && answer !== "yes") {
+    console.log(
+      "Aborted by reviewer. Refine the ticket or plan.md and re-run.",
+    );
+    process.exit(0);
+  }
+} else {
+  console.log(`\n[2/6] Skipped — loading cached ${planPath}`);
+  plan = fs.existsSync(planPath) ? fs.readFileSync(planPath, "utf8") : "";
 }
 
 // 3. Implement (Coder Sub-Agent)
-console.log("\n[3/6] Implementation phase...");
-runSubAgent(
-  "Coder",
-  MODELS.coder,
-  "agents/coder.md",
-  `Ticket:\n${ticketText}\n\nApproved Plan:\n${plan}\n\nImplement strictly the src/ changes.`,
-);
+if (startStep <= 3) {
+  console.log("\n[3/6] Implementation phase...");
+  runSubAgent(
+    "Coder",
+    MODELS.coder,
+    "agents/coder.md",
+    `Ticket:\n${ticketText}\n\nApproved Plan:\n${plan}\n\nImplement strictly the src/ changes.`,
+  );
+} else {
+  console.log(`\n[3/6] Skipped (using existing files on ${branch})`);
+}
 
 // 4. Author Tests (Test Writer Sub-Agent)
-console.log("\n[4/6] Test authoring phase...");
-const srcDiff = sh(
-  "git diff -- src/ && git ls-files --others --exclude-standard src/",
-);
-runSubAgent(
-  "Test Writer",
-  MODELS.testWriter,
-  "agents/test-writer.md",
-  `Ticket:\n${ticketText}\n\nApproved Plan:\n${plan}\n\nCurrent src/ changes:\n${srcDiff}`,
-);
+if (startStep <= 4) {
+  console.log("\n[4/6] Test authoring phase...");
+  const srcDiff = sh(
+    "git diff -- src/ && git ls-files --others --exclude-standard src/",
+  );
+  runSubAgent(
+    "Test Writer",
+    MODELS.testWriter,
+    "agents/test-writer.md",
+    `Ticket:\n${ticketText}\n\nApproved Plan:\n${plan}\n\nCurrent src/ changes:\n${srcDiff}`,
+  );
+} else {
+  console.log(`\n[4/6] Skipped (resuming from step ${startStep})`);
+}
 
 // 5. Evaluator-Optimizer Loop (Deterministic Tests + Independent Review)
 console.log("\n[5/6] Verification & Review loop...");
@@ -135,9 +223,8 @@ for (let attempt = 1; attempt <= 3; attempt++) {
   );
 
   const fullDiff = sh("git diff");
-  const reviewRaw = runSubAgent(
+  const reviewRaw = await runGroqDirect(
     "PR Approver",
-    MODELS.approver,
     "agents/pr-approver.md",
     `Ticket:\n${ticketText}\n\nApproved Plan:\n${plan}\n\nDiff:\n${fullDiff}\n\nTest Output:\n${testLog.slice(-1500)}`,
   );
@@ -201,7 +288,10 @@ sh(`git commit -m "feat: resolve #${ticketId}"`);
 sh(`git push -u origin ${branch}`);
 
 const draftFlag = passed && review.verdict === "APPROVE" ? "" : "--draft";
+const prTitle = issue?.title
+  ? `feat: ${issue.title} (#${ticketId})`
+  : `feat: resolve #${ticketId}`;
 const prUrl = sh(
-  `gh pr create ${draftFlag} --title "feat: ${issue.title} (#${ticketId})" --body-file ${prBodyPath} --base main`,
+  `gh pr create ${draftFlag} --title "${prTitle.replaceAll('"', '\\"')}" --body-file ${prBodyPath} --base main`,
 );
 console.log(`\nDone! PR created: ${prUrl}`);
