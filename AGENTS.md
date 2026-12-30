@@ -1,24 +1,19 @@
-# AGENTS.md — Repository Engineering Standards
+# AGENTS.md — Node.js Engineering Standards
 
 ## Stack & Commands
 
-- Runtime: Node.js (ES Modules, `"type": "module"`)
-- Test runner: `npm test` (runs `vitest run` non-interactively)
+- Bundler / Dev Server: Vite + React (`@vitejs/plugin-react`)
+- Test runner: `npm test` (`vitest run`, jsdom environment, non-interactive)
+- Build check: `npm run build` (`vite build`)
 
-## Directory Ownership
+## File Ownership
 
-- `src/`: Production source code (owned by **Coder** agent).
-- `tests/`: Vitest unit tests (owned by **Test Writer** agent).
-- `.agent-artifacts/`: Ephemeral run logs, plans, and reviews (gitignored).
+- `src/`: Production code (owned by **Coder** sub-agent)
+- `tests/`: Vitest unit/integration tests (owned by **Test Writer** sub-agent)
+- `.agent-artifacts/`: Ephemeral plans, test logs, review JSON (gitignored)
 
-## Coding Conventions
+## Rules
 
-- Keep changes minimal and strictly scoped to the ticket and approved `plan.md`.
-- No dead code, placeholder TODOs, or unrequested refactors.
-- Validate inputs explicitly and throw clear errors (`TypeError`, `RangeError`, etc.).
-- Export clean, named functions.
-
-## Definition of Done
-
-- `npm test` exits with code `0`.
-- PR Approver returns `"verdict": "APPROVE"` with zero blocking issues.
+- Follow the approved `plan.md` strictly; no unrequested dependencies or refactors.
+- Validate inputs and throw explicit errors (`TypeError`, `RangeError`).
+- Keep business logic inside `src/services/` when stateful or I/O-backed.
